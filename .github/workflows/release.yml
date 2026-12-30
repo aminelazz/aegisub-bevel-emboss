@@ -1,0 +1,192 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag_version:
+        description: 'Version string for manual dry-run builds (e.g. 1.0.0)'
+        required: false
+        default: '0.0.0-dev'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag_version: ${{ steps.version.outputs.tag_version }}
+      is_release: ${{ steps.version.outputs.is_release }}
+    steps:
+      - name: Compute and validate tag version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" && "${GITHUB_REF}" == refs/tags/* ]]; then
+            RAW_TAG="${GITHUB_REF_NAME}"
+            if [[ ! "$RAW_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Tag '$RAW_TAG' does not match v*.*.* or X.Y.Z semver format. Skipping release."
+              echo "is_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            VERSION="${RAW_TAG#v}"
+            echo "tag_version=${VERSION}" >> "$GITHUB_OUTPUT"
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+          else
+            RAW_VER="${{ github.event.inputs.tag_version || '0.0.0-dev' }}"
+            VERSION="${RAW_VER#v}"
+            echo "tag_version=${VERSION}" >> "$GITHUB_OUTPUT"
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            zip_name: aegisub-bevel-emboss-windows.zip
+          - os: ubuntu-latest
+            platform: linux
+            zip_name: aegisub-bevel-emboss-linux.zip
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      # ---- Windows: Build FriBiDi DLL for Pillow Raqm Arabic Shaping ----
+      - name: Enable MSVC Developer Environment (Windows)
+        if: matrix.platform == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build & verify FriBiDi DLL (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          pip install meson ninja
+          New-Item -ItemType Directory -Force -Path build_libs | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz" -OutFile "fribidi-1.0.16.tar.xz"
+          tar -xf fribidi-1.0.16.tar.xz
+          Push-Location fribidi-1.0.16
+          meson setup build --buildtype=release -Ddocs=false -Dtests=false -Dbin=false
+          ninja -C build
+          $dll = Get-ChildItem -Path build -Filter "*fribidi*.dll" -Recurse | Select-Object -First 1
+          if (-not $dll) {
+            throw "Failed to locate compiled fribidi DLL"
+          }
+          Copy-Item $dll.FullName "..\build_libs\fribidi-0.dll" -Force
+          Pop-Location
+          $pyDir = Split-Path -Parent (Get-Command python).Source
+          Copy-Item "build_libs\fribidi-0.dll" (Join-Path $pyDir "fribidi-0.dll") -Force
+          python -c "from PIL import features; assert features.check('raqm'), 'Raqm unavailable after FriBiDi install'; print('Windows Pillow Raqm: OK')"
+
+      - name: Compile with PyInstaller (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          pyinstaller --onefile --windowed --name bevel_worker --add-binary "build_libs\fribidi-0.dll;." bevel_worker.py
+
+      - name: Smoke test Windows binary
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          .\dist\bevel_worker.exe --self-test --report self_test.json
+          Start-Sleep -Seconds 1
+          if (-not (Test-Path self_test.json)) {
+            throw "self_test.json was not produced by bevel_worker.exe"
+          }
+          Get-Content self_test.json
+          python -c "import json; d = json.load(open('self_test.json', encoding='utf-8')); assert d.get('ok') is True and d.get('raqm') is True, d"
+
+      - name: Package Windows release zip
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path pkg | Out-Null
+          Copy-Item dist\bevel_worker.exe pkg\bevel_worker.exe
+          Copy-Item bevel_emboss.lua pkg\bevel_emboss.lua
+          Compress-Archive -Path pkg\* -DestinationPath "${{ matrix.zip_name }}" -Force
+
+      # ---- Linux: Install Tk + FriBiDi + Fonts for Arabic Shaping ----
+      - name: Install system libraries (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk tk-dev libfribidi0 fontconfig fonts-dejavu-core zip
+
+      - name: Locate FriBiDi & verify Raqm (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          FRIBIDI_SO="$(ldconfig -p | awk '/libfribidi\.so\.0/ {print $NF; exit}')"
+          if [ -z "$FRIBIDI_SO" ] || [ ! -f "$FRIBIDI_SO" ]; then
+            echo "ERROR: libfribidi.so.0 not found"
+            exit 1
+          fi
+          echo "Found FriBiDi: $FRIBIDI_SO"
+          echo "FRIBIDI_SO=$FRIBIDI_SO" >> "$GITHUB_ENV"
+          python3 -c "from PIL import features; assert features.check('raqm'), 'Raqm unavailable'; print('Linux Pillow Raqm: OK')"
+
+      - name: Compile with PyInstaller (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          pyinstaller --onefile --windowed --name bevel_worker --add-binary "${FRIBIDI_SO}:." bevel_worker.py
+
+      - name: Smoke test Linux binary
+        if: matrix.platform == 'linux'
+        run: |
+          chmod +x dist/bevel_worker
+          ./dist/bevel_worker --self-test --report self_test.json
+          cat self_test.json
+          python3 -c "import json; d = json.load(open('self_test.json', encoding='utf-8')); assert d.get('ok') is True and d.get('raqm') is True, d"
+
+      - name: Package Linux release zip
+        if: matrix.platform == 'linux'
+        run: |
+          mkdir -p pkg
+          cp dist/bevel_worker pkg/bevel_worker
+          chmod +x pkg/bevel_worker
+          cp bevel_emboss.lua pkg/bevel_emboss.lua
+          (cd pkg && zip -9 "../${{ matrix.zip_name }}" bevel_worker bevel_emboss.lua)
+
+      - name: Upload packaged zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}-release
+          path: ${{ matrix.zip_name }}
+
+  release:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: release_assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "aegisub-bevel-emboss v${{ needs.prepare.outputs.tag_version }}"
+          files: |
+            release_assets/aegisub-bevel-emboss-windows.zip
+            release_assets/aegisub-bevel-emboss-linux.zip
+          generate_release_notes: true
