@@ -107,12 +107,16 @@ jobs:
         if: matrix.platform == 'windows'
         shell: pwsh
         run: |
-          .\dist\bevel_worker.exe --self-test --report self_test.json
-          Start-Sleep -Seconds 1
-          if (-not (Test-Path self_test.json)) {
+          $reportPath = Join-Path (Get-Location) "self_test.json"
+          if (Test-Path $reportPath) { Remove-Item $reportPath -Force }
+          $proc = Start-Process -FilePath ".\dist\bevel_worker.exe" -ArgumentList "--self-test", "--report", "`"$reportPath`"" -WorkingDirectory (Get-Location) -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "bevel_worker.exe --self-test exited with code $($proc.ExitCode)"
+          }
+          if (-not (Test-Path $reportPath)) {
             throw "self_test.json was not produced by bevel_worker.exe"
           }
-          Get-Content self_test.json
+          Get-Content $reportPath
           python -c "import json; d = json.load(open('self_test.json', encoding='utf-8')); assert d.get('ok') is True and d.get('raqm') is True, d"
 
       - name: Package Windows release zip

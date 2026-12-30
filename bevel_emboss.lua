@@ -587,7 +587,7 @@ local function build_worker_command(worker_path, payload_path)
             -- Use pythonw to avoid console window behind Tkinter GUI
             return 'pythonw ' .. shell_quote(worker_path) .. ' --aegisub ' .. shell_quote(payload_path)
         end
-        return shell_quote(worker_path) .. ' --aegisub ' .. shell_quote(payload_path)
+        return '"' .. shell_quote(worker_path) .. ' --aegisub ' .. shell_quote(payload_path) .. '"'
     else
         if is_py then
             return 'python3 ' .. shell_quote(worker_path) .. ' --aegisub ' .. shell_quote(payload_path)
