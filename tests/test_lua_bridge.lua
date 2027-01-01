@@ -101,4 +101,23 @@ assert(subs[5].text == "SHADOW" and subs[5].layer == 3, "Layer 1 shadow mismatch
 assert(subs[6].text == "HIGHLIGHT" and subs[6].layer == 4, "Layer 2 highlight mismatch")
 assert(subs[7].comment == true, "Original guide line must be commented out")
 
+-- 6. Extra italic & style angle edge cases (st.italic=1, st.angle=12, \i-1, \iclip)
+local styles2 = {
+    Ital = {
+        fontname = "Cairo", fontsize = 130, bold = 1, italic = 1,
+        color1 = "&H00FFFFFF&", color3 = "&H00000000&",
+        outline = 0, shadow = 0, align = 5, scale_x = 100, scale_y = 100, angle = 12,
+    },
+}
+local sp_style = T.parse_line_spec({ style = "Ital", text = "{\\iclip(0,0,10,10)}نص" }, 1, 1920, 1080, styles2)
+assert(sp_style.italic == true, "st.italic=1 should enable italic and \\iclip must not disable it")
+assert(sp_style.bold == true, "st.bold=1 should enable bold")
+assert(sp_style.frz == 12, "st.angle should inherit into frz")
+
+local sp_neg = T.parse_line_spec({ style = "Sign", text = "{\\i-1}نص" }, 2, 1920, 1080, styles)
+assert(sp_neg.italic == true, "\\i-1 should enable italic")
+
+local sp_off = T.parse_line_spec({ style = "Ital", text = "{\\i0}نص" }, 3, 1920, 1080, styles2)
+assert(sp_off.italic == false, "\\i0 should disable style italic")
+
 print("ALL LUA BRIDGE TESTS PASSED")

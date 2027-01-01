@@ -18,12 +18,14 @@ import argparse
 import ctypes
 import dataclasses
 import functools
+import hashlib
 import io
 import json
 import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -69,6 +71,8 @@ from PIL import Image, ImageDraw, ImageFont, features as pil_features
 # Constants & Defaults
 # ---------------------------------------------------------------------------
 SUPERSAMPLE = 2
+FAUX_ITALIC_SHEAR = 0.2126  # tan(12°), matching libass/VSFilter synthetic oblique
+_GDI_CACHE_DIR = Path(tempfile.gettempdir()) / "aegisub_bevel_gdi_fonts"
 
 STYLES = (
     "Inner Bevel",
@@ -523,12 +527,87 @@ def _parse_win_font_name_and_style(raw_name: str) -> Tuple[str, str]:
     return (family or clean_name, style)
 
 
+class _LOGFONTW(ctypes.Structure):
+    _fields_ = [
+        ("lfHeight", ctypes.c_int32),
+        ("lfWidth", ctypes.c_int32),
+        ("lfEscapement", ctypes.c_int32),
+        ("lfOrientation", ctypes.c_int32),
+        ("lfWeight", ctypes.c_int32),
+        ("lfItalic", ctypes.c_uint8),
+        ("lfUnderline", ctypes.c_uint8),
+        ("lfStrikeOut", ctypes.c_uint8),
+        ("lfCharSet", ctypes.c_uint8),
+        ("lfOutPrecision", ctypes.c_uint8),
+        ("lfClipPrecision", ctypes.c_uint8),
+        ("lfQuality", ctypes.c_uint8),
+        ("lfPitchAndFamily", ctypes.c_uint8),
+        ("lfFaceName", ctypes.c_wchar * 32),
+    ]
+
+
+class _ENUMLOGFONTEXW(ctypes.Structure):
+    _fields_ = [
+        ("elfLogFont", _LOGFONTW),
+        ("elfFullName", ctypes.c_wchar * 64),
+        ("elfStyle", ctypes.c_wchar * 32),
+        ("elfScript", ctypes.c_wchar * 32),
+    ]
+
+
+_GDI32_CONFIGURED = False
+
+
+def _get_win32_gdi32() -> Any:
+    """Return ctypes.windll.gdi32 with explicit 64-bit-safe argtypes and restype."""
+    global _GDI32_CONFIGURED
+    gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+    if not _GDI32_CONFIGURED:
+        gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+        gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+        gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+        gdi32.DeleteDC.restype = ctypes.c_int
+        gdi32.CreateFontIndirectW.argtypes = [ctypes.c_void_p]
+        gdi32.CreateFontIndirectW.restype = ctypes.c_void_p
+        gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        gdi32.SelectObject.restype = ctypes.c_void_p
+        gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+        gdi32.DeleteObject.restype = ctypes.c_int
+        gdi32.GetTextFaceW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        gdi32.GetTextFaceW.restype = ctypes.c_int
+        gdi32.GetFontData.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        gdi32.GetFontData.restype = ctypes.c_uint32
+        gdi32.GetFontResourceInfoW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        gdi32.GetFontResourceInfoW.restype = ctypes.c_int
+        gdi32.EnumFontFamiliesExW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_ssize_t,
+            ctypes.c_uint32,
+        ]
+        gdi32.EnumFontFamiliesExW.restype = ctypes.c_int
+        _GDI32_CONFIGURED = True
+    return gdi32
+
+
 def _gdi_font_resource_description(font_path: str) -> str:
     """Query Windows GDI GetFontResourceInfoW (QFR_DESCRIPTION=1) for a font file's true face name."""
     if os.name != "nt":
         return ""
     try:
-        gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+        gdi32 = _get_win32_gdi32()
         qfr_description = 1
         cb = ctypes.c_uint32(0)
         ok = gdi32.GetFontResourceInfoW(str(font_path), ctypes.byref(cb), None, qfr_description)
@@ -548,27 +627,8 @@ def _gdi_font_resource_logfont_style(font_path: str) -> Optional[Tuple[bool, boo
     if os.name != "nt":
         return None
     try:
-        gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+        gdi32 = _get_win32_gdi32()
         qfr_logfont = 2
-
-        class _LOGFONTW(ctypes.Structure):
-            _fields_ = [
-                ("lfHeight", ctypes.c_int32),
-                ("lfWidth", ctypes.c_int32),
-                ("lfEscapement", ctypes.c_int32),
-                ("lfOrientation", ctypes.c_int32),
-                ("lfWeight", ctypes.c_int32),
-                ("lfItalic", ctypes.c_uint8),
-                ("lfUnderline", ctypes.c_uint8),
-                ("lfStrikeOut", ctypes.c_uint8),
-                ("lfCharSet", ctypes.c_uint8),
-                ("lfOutPrecision", ctypes.c_uint8),
-                ("lfClipPrecision", ctypes.c_uint8),
-                ("lfQuality", ctypes.c_uint8),
-                ("lfPitchAndFamily", ctypes.c_uint8),
-                ("lfFaceName", ctypes.c_wchar * 32),
-            ]
-
         lf = _LOGFONTW()
         cb = ctypes.c_uint32(ctypes.sizeof(lf))
         ok = gdi32.GetFontResourceInfoW(str(font_path), ctypes.byref(cb), ctypes.byref(lf), qfr_logfont)
@@ -577,6 +637,347 @@ def _gdi_font_resource_logfont_style(font_path: str) -> Optional[Tuple[bool, boo
         return (lf.lfWeight >= 600, lf.lfItalic != 0)
     except Exception:
         return None
+
+
+def _valid_sfnt_header(data: bytes) -> bool:
+    return len(data) >= 12 and data[:4] in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1", b"ttcf")
+
+
+def _extract_windows_gdi_font_bytes(font_name: str, bold: bool = False, italic: bool = False) -> Optional[bytes]:
+    """Extract raw TTF/OTF/TTC font bytes from active Windows GDI (finds NexusFont AddFontResourceW fonts)."""
+    req = (font_name or "").strip()
+    if os.name != "nt" or not req:
+        return None
+    gdi_error = 0xFFFFFFFF
+    ttcf_tag = 0x66637474  # 'ttcf' in little-endian DWORD
+    hdc = None
+    hfont = None
+    old_font = None
+    try:
+        gdi32 = _get_win32_gdi32()
+        hdc = gdi32.CreateCompatibleDC(None)
+        if not hdc:
+            return None
+
+        lf = _LOGFONTW()
+        lf.lfHeight = -32
+        lf.lfWeight = 700 if bold else 400
+        lf.lfItalic = 1 if italic else 0
+        lf.lfCharSet = 1  # DEFAULT_CHARSET
+        lf.lfOutPrecision = 7  # OUT_TT_PRECIS
+        lf.lfFaceName = req[:31]
+
+        hfont = gdi32.CreateFontIndirectW(ctypes.byref(lf))
+        if not hfont:
+            return None
+        old_font = gdi32.SelectObject(hdc, hfont)
+
+        # Reject GDI substitution (e.g. Arial / MS Sans Serif) if requested family isn't actually loaded
+        face_buf = ctypes.create_unicode_buffer(64)
+        gdi32.GetTextFaceW(hdc, 64, face_buf)
+        actual = face_buf.value.strip()
+        if not actual:
+            return None
+        req_l = req.lower()
+        act_l = actual.lower()
+        if act_l != req_l and not (len(req_l) >= 31 and act_l == req_l[:31]):
+            return None
+
+        def _read_table(dw_table: int) -> Optional[bytes]:
+            sz = int(gdi32.GetFontData(hdc, dw_table, 0, None, 0))
+            if sz <= 0 or sz >= gdi_error:
+                return None
+            buf = (ctypes.c_ubyte * sz)()
+            got = int(gdi32.GetFontData(hdc, dw_table, 0, buf, sz))
+            if got != sz:
+                return None
+            return bytes(buf)
+
+        raw = _read_table(0)
+        if raw and _valid_sfnt_header(raw):
+            return raw
+        raw_ttc = _read_table(ttcf_tag)
+        if raw_ttc and _valid_sfnt_header(raw_ttc):
+            return raw_ttc
+        return None
+    except Exception:
+        return None
+    finally:
+        try:
+            gdi32 = _get_win32_gdi32()
+            if hdc and old_font:
+                gdi32.SelectObject(hdc, old_font)
+            if hfont:
+                gdi32.DeleteObject(hfont)
+            if hdc:
+                gdi32.DeleteDC(hdc)
+        except Exception:
+            pass
+
+
+@functools.lru_cache(maxsize=128)
+def _extract_windows_gdi_font(font_name: str, bold: bool = False, italic: bool = False) -> Optional[str]:
+    """Extract an active Windows GDI font (including NexusFont-loaded fonts) into a cached temp file."""
+    raw = _extract_windows_gdi_font_bytes(font_name, bold=bold, italic=italic)
+    if not raw:
+        return None
+    ext = ".otf" if raw[:4] == b"OTTO" else (".ttc" if raw[:4] == b"ttcf" else ".ttf")
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    try:
+        _GDI_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        out_path = _GDI_CACHE_DIR / f"{digest}{ext}"
+        if not out_path.is_file() or out_path.stat().st_size != len(raw):
+            fd, tmp_name = tempfile.mkstemp(prefix=".gdi_", suffix=".tmp", dir=str(_GDI_CACHE_DIR))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw)
+                os.replace(tmp_name, out_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                return None
+        # Verify Pillow/FreeType can load the extracted font
+        ImageFont.truetype(str(out_path), 16)
+        return str(out_path)
+    except Exception:
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _enumerate_windows_gdi_families() -> List[str]:
+    """List all active font family names known to Windows GDI (including NexusFont fonts)."""
+    if os.name != "nt":
+        return []
+    found: Dict[str, str] = {}
+    hdc = None
+    try:
+        gdi32 = _get_win32_gdi32()
+        hdc = gdi32.CreateCompatibleDC(None)
+        if not hdc:
+            return []
+
+        enum_proc_type = ctypes.WINFUNCTYPE(  # type: ignore[attr-defined]
+            ctypes.c_int,
+            ctypes.POINTER(_ENUMLOGFONTEXW),
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_ssize_t,
+        )
+
+        def _cb(lpelfe: Any, _lpntme: Any, _font_type: int, _lparam: int) -> int:
+            try:
+                name = lpelfe.contents.elfLogFont.lfFaceName.strip()
+                if name and not name.startswith("@"):
+                    key = name.lower()
+                    if key not in found:
+                        found[key] = name
+            except Exception:
+                pass
+            return 1
+
+        lf = _LOGFONTW()
+        lf.lfCharSet = 1  # DEFAULT_CHARSET
+        lf.lfFaceName = ""
+        cb = enum_proc_type(_cb)
+        gdi32.EnumFontFamiliesExW(hdc, ctypes.byref(lf), cb, 0, 0)
+    except Exception:
+        return []
+    finally:
+        if hdc:
+            try:
+                _get_win32_gdi32().DeleteDC(hdc)
+            except Exception:
+                pass
+    return sorted(found.values(), key=lambda s: s.lower())
+
+
+def _cmap_fmt4_glyph_id(data: bytes, sub_off: int, cp: int) -> int:
+    if sub_off + 14 > len(data) or cp > 0xFFFF:
+        return 0
+    seg_count_x2 = struct.unpack_from(">H", data, sub_off + 6)[0]
+    seg_count = seg_count_x2 // 2
+    end_off = sub_off + 14
+    start_off = end_off + seg_count_x2 + 2
+    delta_off = start_off + seg_count_x2
+    range_off = delta_off + seg_count_x2
+    if range_off + seg_count_x2 > len(data):
+        return 0
+    for i in range(seg_count):
+        end_code = struct.unpack_from(">H", data, end_off + i * 2)[0]
+        if cp > end_code:
+            continue
+        start_code = struct.unpack_from(">H", data, start_off + i * 2)[0]
+        if cp < start_code:
+            return 0
+        id_delta = struct.unpack_from(">h", data, delta_off + i * 2)[0]
+        id_range_pos = range_off + i * 2
+        id_range_offset = struct.unpack_from(">H", data, id_range_pos)[0]
+        if id_range_offset == 0:
+            return (cp + id_delta) & 0xFFFF
+        glyph_pos = id_range_pos + id_range_offset + (cp - start_code) * 2
+        if glyph_pos + 2 > len(data):
+            return 0
+        gid = struct.unpack_from(">H", data, glyph_pos)[0]
+        return 0 if gid == 0 else ((gid + id_delta) & 0xFFFF)
+    return 0
+
+
+def _cmap_fmt12_glyph_id(data: bytes, sub_off: int, cp: int) -> int:
+    if sub_off + 16 > len(data):
+        return 0
+    num_groups = struct.unpack_from(">I", data, sub_off + 12)[0]
+    pos = sub_off + 16
+    if pos + num_groups * 12 > len(data):
+        return 0
+    for _ in range(num_groups):
+        start_char, end_char, start_gid = struct.unpack_from(">III", data, pos)
+        if cp < start_char:
+            return 0
+        if start_char <= cp <= end_char:
+            return start_gid + (cp - start_char)
+        pos += 12
+    return 0
+
+
+def _check_cmap_arabic(data: bytes, cmap_off: int, cmap_len: int) -> Optional[bool]:
+    if cmap_off + 4 > len(data) or cmap_len < 4:
+        return None
+    cmap_end = min(len(data), cmap_off + cmap_len)
+    num_tables = struct.unpack_from(">H", data, cmap_off + 2)[0]
+    chosen: List[Tuple[int, int]] = []
+    for i in range(num_tables):
+        rec = cmap_off + 4 + i * 8
+        if rec + 8 > cmap_end:
+            break
+        pid, eid, rel_off = struct.unpack_from(">HHI", data, rec)
+        sub_off = cmap_off + rel_off
+        if sub_off + 4 > cmap_end:
+            continue
+        fmt = struct.unpack_from(">H", data, sub_off)[0]
+        if (pid == 3 and eid == 10 and fmt == 12) or (pid == 0 and fmt == 12):
+            chosen.append((3, sub_off))
+        elif (pid == 3 and eid == 1 and fmt == 4) or (pid == 0 and fmt == 4):
+            chosen.append((2, sub_off))
+    if not chosen:
+        return None
+    chosen.sort(key=lambda item: item[0], reverse=True)
+    probe_cps = (0x0627, 0x0628, 0x0644)  # Alef, Beh, Lam
+    for _, sub_off in chosen:
+        fmt = struct.unpack_from(">H", data, sub_off)[0]
+        try:
+            if fmt == 12:
+                return all(_cmap_fmt12_glyph_id(data, sub_off, cp) != 0 for cp in probe_cps)
+            if fmt == 4:
+                return all(_cmap_fmt4_glyph_id(data, sub_off, cp) != 0 for cp in probe_cps)
+        except Exception:
+            continue
+    return None
+
+
+@functools.lru_cache(maxsize=256)
+def read_sfnt_info(font_path: str, face_index: int = 0) -> Dict[str, Any]:
+    """Read vertical metrics, style flags, family name, and Arabic cmap coverage from TTF/OTF/TTC."""
+    info: Dict[str, Any] = {
+        "upm": 1000,
+        "win_asc": 0,
+        "win_desc": 0,
+        "hhea_asc": 0,
+        "hhea_desc": 0,
+        "typo_asc": 0,
+        "typo_desc": 0,
+        "is_italic": False,
+        "is_bold": False,
+        "family_name": "",
+        "has_arabic": None,
+    }
+    try:
+        data = Path(font_path).read_bytes()
+        if len(data) < 12:
+            return info
+        offset = 0
+        if data[:4] == b"ttcf":
+            num_fonts = struct.unpack_from(">I", data, 8)[0]
+            if num_fonts <= 0:
+                return info
+            fi = min(max(0, face_index), num_fonts - 1)
+            if 12 + (fi + 1) * 4 > len(data):
+                return info
+            offset = struct.unpack_from(">I", data, 12 + fi * 4)[0]
+        if offset + 12 > len(data):
+            return info
+        num_tables = struct.unpack_from(">H", data, offset + 4)[0]
+        tables: Dict[str, Tuple[int, int]] = {}
+        for i in range(num_tables):
+            rec = offset + 12 + i * 16
+            if rec + 16 > len(data):
+                break
+            tag = data[rec : rec + 4].decode("ascii", "ignore")
+            toff, tlen = struct.unpack_from(">II", data, rec + 8)
+            tables[tag] = (toff, tlen)
+
+        mac_style = 0
+        if "head" in tables and tables["head"][1] >= 46 and tables["head"][0] + 46 <= len(data):
+            ho = tables["head"][0]
+            upm = struct.unpack_from(">H", data, ho + 18)[0]
+            if upm > 0:
+                info["upm"] = upm
+            mac_style = struct.unpack_from(">H", data, ho + 44)[0]
+
+        if "hhea" in tables and tables["hhea"][1] >= 8 and tables["hhea"][0] + 8 <= len(data):
+            info["hhea_asc"], info["hhea_desc"] = struct.unpack_from(">hh", data, tables["hhea"][0] + 4)
+
+        fs_sel = 0
+        weight_class = 0
+        if "OS/2" in tables and tables["OS/2"][1] >= 78 and tables["OS/2"][0] + 78 <= len(data):
+            oo = tables["OS/2"][0]
+            weight_class = struct.unpack_from(">H", data, oo + 4)[0]
+            fs_sel = struct.unpack_from(">H", data, oo + 62)[0]
+            info["typo_asc"], info["typo_desc"] = struct.unpack_from(">hh", data, oo + 68)
+            info["win_asc"], info["win_desc"] = struct.unpack_from(">HH", data, oo + 74)
+
+        if "name" in tables and tables["name"][1] >= 6 and tables["name"][0] + 6 <= len(data):
+            no, nlen = tables["name"]
+            n_end = min(len(data), no + nlen)
+            count, str_off = struct.unpack_from(">HH", data, no + 2)
+            best_prio = -1
+            for i in range(count):
+                r = no + 6 + i * 12
+                if r + 12 > n_end:
+                    break
+                pid, eid, lid, nid, slen, soff = struct.unpack_from(">HHHHHH", data, r)
+                if nid != 1:
+                    continue
+                s_start = no + str_off + soff
+                s_end = s_start + slen
+                if s_end > len(data):
+                    continue
+                raw_s = data[s_start:s_end]
+                if pid == 3 and eid in (1, 10):
+                    prio = 3 if lid == 0x0409 else 2
+                    try:
+                        val = raw_s.decode("utf-16-be").strip()
+                    except Exception:
+                        continue
+                elif pid == 1 and eid == 0:
+                    prio = 1
+                    val = raw_s.decode("latin-1", "ignore").strip()
+                else:
+                    continue
+                if val and prio > best_prio:
+                    best_prio = prio
+                    info["family_name"] = val
+
+        if "cmap" in tables:
+            co, clen = tables["cmap"]
+            info["has_arabic"] = _check_cmap_arabic(data, co, clen)
+
+        info["is_italic"] = bool((mac_style & 0x0002) or (fs_sel & 0x0001) or (fs_sel & 0x0200))
+        info["is_bold"] = bool((mac_style & 0x0001) or (fs_sel & 0x0020) or (weight_class >= 600))
+    except Exception:
+        pass
+    return info
 
 
 def _style_from_flags(is_bold: bool, is_italic: bool) -> str:
@@ -738,6 +1139,13 @@ def list_font_families() -> List[str]:
         if key not in seen:
             seen.add(key)
             families.append(fam)
+    if os.name == "nt":
+        for fam in _enumerate_windows_gdi_families():
+            key = fam.lower()
+            if key not in seen:
+                seen.add(key)
+                families.append(fam)
+    families.sort(key=lambda s: s.lower())
     return families
 
 
@@ -751,6 +1159,13 @@ def _style_score(style_str: str, bold: bool, italic: bool) -> int:
     if not bold and not italic and ("regular" in s or "book" in s or "normal" in s or "medium" in s):
         score += 1
     return score
+
+
+def _style_matches_exact(style_str: str, bold: bool, italic: bool) -> bool:
+    s = style_str.lower()
+    is_bold = any(k in s for k in ("bold", "heavy", "black", "demibold", "semibold"))
+    is_italic = any(k in s for k in ("italic", "oblique", "slanted"))
+    return (is_bold == bold) and (is_italic == italic)
 
 
 def resolve_font_file(
@@ -769,20 +1184,38 @@ def resolve_font_file(
     fonts = list_system_fonts()
     target = (font_name or "").strip().lower()
 
-    # Instant exact match from cached font map (handles regular + Bold/Italic)
+    # 1. Exact family match from cached Registry / Fontconfig font map
     if target:
         candidates = lookup.get(target)
         if candidates:
-            best = max(candidates, key=lambda item: _style_score(item[0], bold, italic))
-            return best[1]
+            best_style, best_path = max(candidates, key=lambda item: _style_score(item[0], bold, italic))
+            # On Windows, if Bold/Italic variant wasn't in Registry, check active GDI
+            # in case NexusFont loaded that variant dynamically.
+            if os.name == "nt" and (bold or italic) and not _style_matches_exact(best_style, bold, italic):
+                gdi_variant = _extract_windows_gdi_font(font_name, bold=bold, italic=italic)
+                if gdi_variant:
+                    return gdi_variant
+            return best_path
 
-        # Substring fallback match (e.g., partial family name from ASS \fn)
-        partial = [item for item in fonts if target in item[0].lower()]
-        if partial:
-            best = max(partial, key=lambda item: _style_score(item[1], bold, italic))
-            return best[2]
+    # 2. Windows Active GDI lookup (finds fonts temporarily loaded by NexusFont via AddFontResourceW)
+    if os.name == "nt" and target:
+        gdi_path = _extract_windows_gdi_font(font_name, bold=bold, italic=italic)
+        if gdi_path:
+            return gdi_path
 
-    # Try fc-match on Unix if installed and target provided
+    # 3. Safe word-boundary prefix match (never arbitrary substring matches that grab unrelated Latin fonts)
+    if target:
+        prefix = [
+            item
+            for item in fonts
+            if item[0].lower().startswith(target + " ") or item[0].lower().startswith(target + "-")
+        ]
+        if prefix:
+            best = max(prefix, key=lambda item: _style_score(item[1], bold, italic))
+            if not prefer_arabic or read_sfnt_info(best[2]).get("has_arabic") is not False:
+                return best[2]
+
+    # 4. Try fc-match on Unix if installed and target provided
     if os.name != "nt" and target:
         fc_match = shutil.which("fc-match")
         if fc_match:
@@ -796,11 +1229,12 @@ def resolve_font_file(
                 )
                 matched = proc.stdout.strip().splitlines()
                 if matched and os.path.isfile(matched[0]):
-                    return matched[0]
+                    if not prefer_arabic or read_sfnt_info(matched[0]).get("has_arabic") is not False:
+                        return matched[0]
             except Exception:
                 pass
 
-    # Fallback Arabic-capable font chain
+    # 5. Fallback Arabic-capable font chain (verified via SFNT cmap when prefer_arabic=True)
     if prefer_arabic and os.name != "nt":
         fc_match = shutil.which("fc-match")
         if fc_match:
@@ -820,10 +1254,16 @@ def resolve_font_file(
 
     for fallback_name in ARABIC_FALLBACK_FONTS:
         fl = fallback_name.lower()
-        candidates = [item for item in fonts if item[0].lower() == fl]
+        candidates = lookup.get(fl)
         if candidates:
-            best = max(candidates, key=lambda item: _style_score(item[1], bold, italic))
-            return best[2]
+            best = max(candidates, key=lambda item: _style_score(item[0], bold, italic))
+            if not prefer_arabic or read_sfnt_info(best[1]).get("has_arabic") is True:
+                return best[1]
+
+    if prefer_arabic:
+        for _, _, fpath in fonts:
+            if read_sfnt_info(fpath).get("has_arabic") is True:
+                return fpath
 
     if fonts:
         return fonts[0][2]
@@ -839,14 +1279,51 @@ def _load_pil_font(font_path: str, px_size: int) -> Tuple[ImageFont.FreeTypeFont
         return ImageFont.truetype(font_path, px_size, layout_engine=ImageFont.Layout.BASIC), False
 
 
+def get_ass_font_metrics(
+    font_path: str,
+    ass_fs: float,
+    supersample: int = SUPERSAMPLE,
+) -> Tuple[int, float, float, Dict[str, Any]]:
+    """Compute Pillow em-size and OS/2 ascender/descender matching VSFilter/libass real-dimension sizing.
+
+    Returns (em_px, win_asc_px, win_desc_px, sfnt_info).
+    """
+    info = read_sfnt_info(font_path)
+    upm = max(1.0, float(info.get("upm") or 1000))
+    win_asc = int(info.get("win_asc") or 0)
+    win_desc = int(info.get("win_desc") or 0)
+    hhea_asc = int(info.get("hhea_asc") or 0)
+    hhea_desc = int(info.get("hhea_desc") or 0)
+    typo_asc = int(info.get("typo_asc") or 0)
+    typo_desc = int(info.get("typo_desc") or 0)
+
+    if win_asc + win_desc > 0:
+        metric_asc = float(win_asc)
+        metric_desc = float(win_desc)
+    elif hhea_asc - hhea_desc > 0:
+        metric_asc = float(hhea_asc)
+        metric_desc = float(-hhea_desc)
+    elif typo_asc - typo_desc > 0:
+        metric_asc = float(typo_asc)
+        metric_desc = float(-typo_desc)
+    else:
+        ref_size = 200
+        ref_font, _ = _load_pil_font(font_path, ref_size)
+        asc, desc = ref_font.getmetrics()
+        upm = float(ref_size)
+        metric_asc = float(abs(asc))
+        metric_desc = float(abs(desc))
+
+    metric_h = max(1.0, metric_asc + metric_desc)
+    em_px = max(6, int(round(float(ass_fs) * float(supersample) * upm / metric_h)))
+    win_asc_px = float(em_px) * metric_asc / upm
+    win_desc_px = float(em_px) * metric_desc / upm
+    return em_px, win_asc_px, win_desc_px, info
+
+
 def calibrate_ass_font_size(font_path: str, ass_fs: float, supersample: int = SUPERSAMPLE) -> int:
-    """Calibrate Pillow em-size so rendered height matches libass/VSFilter ascender+descender."""
-    ref_size = 200
-    ref_font, _ = _load_pil_font(font_path, ref_size)
-    asc, desc = ref_font.getmetrics()
-    total = max(1.0, float(asc + desc))
-    ratio = float(ref_size) / total
-    return max(6, int(round(float(ass_fs) * supersample * ratio)))
+    """Calibrate Pillow em-size so rendered height matches VSFilter/libass OS/2 real-dimension sizing."""
+    return get_ass_font_metrics(font_path, ass_fs, supersample=supersample)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -931,73 +1408,118 @@ def render_glyph_mask(line: SubtitleLineSpec, params: BevelParams) -> GlyphRende
     if not font_path:
         raise RuntimeError("No usable TrueType/OpenType font found on this system.")
 
-    px_size = calibrate_ass_font_size(font_path, line.font_size, supersample=SUPERSAMPLE)
-    font, use_raqm = _load_pil_font(font_path, px_size)
-    asc, desc = font.getmetrics()
-    line_height = max(1, int(asc + desc))
+    em_px, win_asc_px, win_desc_px, sfnt_info = get_ass_font_metrics(
+        font_path, line.font_size, supersample=SUPERSAMPLE
+    )
+    font, use_raqm = _load_pil_font(font_path, em_px)
+    ft_asc, _ft_desc = font.getmetrics()
+    ass_line_height = max(1.0, win_asc_px + win_desc_px)
+    apply_faux_italic = bool(line.italic) and not bool(sfnt_info.get("is_italic", False))
 
     # Measure each line with Raqm/RTL shaping enabled
-    line_metrics: List[Tuple[str, str, Tuple[int, int, int, int], int, int]] = []
+    line_metrics: List[Tuple[str, str, Tuple[int, int, int, int], int]] = []
     max_w = 0
     for txt in text_lines:
         direction = "rtl" if (use_raqm and contains_rtl(txt)) else ("ltr" if use_raqm else None)
         if not txt:
-            line_metrics.append((txt, direction or "ltr", (0, 0, 0, line_height), 0, line_height))
+            line_metrics.append((txt, direction or "ltr", (0, 0, 0, int(round(ass_line_height))), 0))
             continue
         bbox_kwargs: Dict[str, Any] = {}
         if direction is not None:
             bbox_kwargs["direction"] = direction
         bbox = font.getbbox(txt, **bbox_kwargs)
         bw = max(1, bbox[2] - bbox[0])
-        bh = max(line_height, bbox[3] - bbox[1])
         max_w = max(max_w, bw)
-        line_metrics.append((txt, direction or "ltr", bbox, bw, bh))
+        line_metrics.append((txt, direction or "ltr", bbox, bw))
 
-    total_h = max(line_height, len(text_lines) * line_height)
+    total_h = max(ass_line_height, len(text_lines) * ass_line_height)
     pad = max(64, int(round((params.size_px + params.soften * 3.0 + line.bord + 8) * SUPERSAMPLE)) + 24)
+    shear_pad = int(math.ceil(ass_line_height * 0.4)) + 16 if apply_faux_italic else 0
+    pad_x = pad + shear_pad
 
     # Extra vertical margin for Arabic harakat / tall ascenders & descenders
-    extra_top = max(24, int(round(line_height * 0.35)))
-    extra_bot = max(24, int(round(line_height * 0.35)))
+    extra_top = max(24, int(round(ass_line_height * 0.4)))
+    extra_bot = max(24, int(round(ass_line_height * 0.4)))
 
-    raw_w = max(16, max_w) + pad * 2
-    raw_h = max(16, total_h) + pad * 2 + extra_top + extra_bot
-
-    canvas = Image.new("L", (raw_w, raw_h), 0)
-    draw = ImageDraw.Draw(canvas)
+    raw_w = max(16, max_w) + pad_x * 2
+    raw_h = max(16, int(math.ceil(total_h))) + pad * 2 + extra_top + extra_bot
 
     # Horizontal alignment column from \an
     col = (line.an - 1) % 3  # 0=left, 1=center, 2=right
-    top_y = pad + extra_top
+    top_y = float(pad + extra_top)
 
-    for idx, (txt, direction, bbox, bw, _) in enumerate(line_metrics):
-        if not txt:
-            continue
-        if col == 0:
-            x = pad - bbox[0]
-        elif col == 1:
-            x = pad + (max_w - bw) / 2.0 - bbox[0]
-        else:
-            x = pad + (max_w - bw) - bbox[0]
-        y = top_y + idx * line_height
-        text_kwargs: Dict[str, Any] = {"fill": 255}
-        if use_raqm:
-            text_kwargs["direction"] = direction
-        draw.text((x, y), txt, font=font, **text_kwargs)
+    if apply_faux_italic:
+        alpha_acc = np.zeros((raw_h, raw_w), dtype=np.uint8)
+        for idx, (txt, direction, bbox, bw) in enumerate(line_metrics):
+            if not txt:
+                continue
+            if col == 0:
+                x = pad_x - bbox[0]
+            elif col == 1:
+                x = pad_x + (max_w - bw) / 2.0 - bbox[0]
+            else:
+                x = pad_x + (max_w - bw) - bbox[0]
+            baseline_y = top_y + idx * ass_line_height + win_asc_px
+            draw_y = baseline_y - float(ft_asc)
+
+            line_canvas = Image.new("L", (raw_w, raw_h), 0)
+            line_draw = ImageDraw.Draw(line_canvas)
+            text_kwargs: Dict[str, Any] = {"fill": 255}
+            if use_raqm:
+                text_kwargs["direction"] = direction
+            line_draw.text((x, draw_y), txt, font=font, **text_kwargs)
+            line_arr = np.array(line_canvas, dtype=np.uint8)
+
+            # Baseline-pivoted horizontal shear: above baseline shifts right (+x), matching libass/VSFilter
+            mat = np.array(
+                [
+                    [1.0, -FAUX_ITALIC_SHEAR, FAUX_ITALIC_SHEAR * baseline_y],
+                    [0.0, 1.0, 0.0],
+                ],
+                dtype=np.float32,
+            )
+            sheared = cv2.warpAffine(
+                line_arr,
+                mat,
+                (raw_w, raw_h),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            np.maximum(alpha_acc, sheared, out=alpha_acc)
+        alpha = alpha_acc
+    else:
+        canvas = Image.new("L", (raw_w, raw_h), 0)
+        draw = ImageDraw.Draw(canvas)
+        for idx, (txt, direction, bbox, bw) in enumerate(line_metrics):
+            if not txt:
+                continue
+            if col == 0:
+                x = pad_x - bbox[0]
+            elif col == 1:
+                x = pad_x + (max_w - bw) / 2.0 - bbox[0]
+            else:
+                x = pad_x + (max_w - bw) - bbox[0]
+            baseline_y = top_y + idx * ass_line_height + win_asc_px
+            draw_y = baseline_y - float(ft_asc)
+            text_kwargs = {"fill": 255}
+            if use_raqm:
+                text_kwargs["direction"] = direction
+            draw.text((x, draw_y), txt, font=font, **text_kwargs)
+        alpha = np.array(canvas, dtype=np.uint8)
 
     # Apply \fscx / \fscy scaling if non-100%
     sx = line.fscx / 100.0
     sy = line.fscy / 100.0
-    anchor_x = pad + (0.0 if col == 0 else (max_w / 2.0 if col == 1 else float(max_w)))
+    anchor_x = pad_x + (0.0 if col == 0 else (max_w / 2.0 if col == 1 else float(max_w)))
     row = (line.an - 1) // 3  # 0=bottom(1,2,3), 1=middle(4,5,6), 2=top(7,8,9)
     if row == 2:
-        anchor_y = float(top_y)
+        anchor_y = top_y
     elif row == 1:
-        anchor_y = float(top_y) + total_h / 2.0
+        anchor_y = top_y + total_h / 2.0
     else:
-        anchor_y = float(top_y) + float(total_h)
+        anchor_y = top_y + total_h
 
-    alpha = np.array(canvas, dtype=np.uint8)
     if abs(sx - 1.0) > 0.005 or abs(sy - 1.0) > 0.005:
         new_w = max(8, int(round(raw_w * sx)))
         new_h = max(8, int(round(raw_h * sy)))
@@ -1033,7 +1555,7 @@ def render_glyph_mask(line: SubtitleLineSpec, params: BevelParams) -> GlyphRende
         text_bbox=tight_bbox,
         font_path=font_path,
         raqm_enabled=use_raqm,
-        px_size=px_size,
+        px_size=em_px,
     )
 
 
@@ -1351,8 +1873,9 @@ def generate_ass_lines(
                     clip_tag = f"\\clip(2,{clip_path})"
                 elif clip_mode == "iclip":
                     clip_tag = f"\\iclip(2,{clip_path})"
+            vec_reset = "\\fscx100\\fscy100" + ("\\frz0" if abs(line.frz) <= 1e-4 else "")
             tags = (
-                f"{{\\an7{pos_tag}{anim_tags}"
+                f"{{\\an7{pos_tag}{anim_tags}{vec_reset}"
                 f"\\bord0\\shad0\\blur{blur_val}"
                 f"\\1c{color_bgr}\\1a{alpha_tag}"
                 f"{clip_tag}\\p2}}"
@@ -1398,8 +1921,9 @@ def generate_ass_lines(
             min_area=3.0,
         )
         total_verts += base_verts
+        vec_reset = "\\fscx100\\fscy100" + ("\\frz0" if abs(line.frz) <= 1e-4 else "")
         base_tags = (
-            f"{{\\an7{pos_tag}{anim_tags}"
+            f"{{\\an7{pos_tag}{anim_tags}{vec_reset}"
             f"\\1c{base_bgr}{fill_a_tag}\\3c{out_bgr}{out_a_tag}"
             f"\\bord{bord_val}\\shad{shad_val}\\p2}}"
         )
@@ -2039,7 +2563,7 @@ class BevelStudioApp:
         fs_row = ttk.Frame(sec_text)
         fs_row.pack(fill=tk.X, padx=6, pady=3)
         ttk.Label(fs_row, text="Size:", width=6).pack(side=tk.LEFT)
-        fs_sp = ttk.Spinbox(fs_row, from_=10, to=400, increment=2, textvariable=self.var_fs, width=6, command=self._schedule_render)
+        fs_sp = ttk.Spinbox(fs_row, from_=6, to=1000, increment=2, textvariable=self.var_fs, width=6, command=self._schedule_render)
         fs_sp.pack(side=tk.LEFT, padx=(0, 8))
         fs_sp.bind("<Return>", lambda _e: self._schedule_render())
         ttk.Checkbutton(fs_row, text="Bold", variable=self.var_bold, command=self._schedule_render).pack(side=tk.LEFT, padx=(0, 6))
@@ -2200,7 +2724,11 @@ class BevelStudioApp:
         fpath = self.filedialog.askopenfilename(**kwargs)
         if fpath:
             self.var_font_path.set(fpath)
-            self.var_font.set(Path(fpath).stem)
+            sfnt_family = str(read_sfnt_info(fpath).get("family_name") or "").strip()
+            if sfnt_family:
+                self.var_font.set(sfnt_family)
+            elif not self.aegisub_mode or not self.var_font.get().strip():
+                self.var_font.set(Path(fpath).stem)
             self.cfg["custom_font_path"] = fpath
             try:
                 save_config({"custom_font_path": fpath})
@@ -2382,6 +2910,16 @@ class BevelStudioApp:
             self.lbl_stats.configure(
                 text=f"Lines: {len(gen.lines)}  |  Vertices: {gen.vertex_count}  |  {raqm_badge}"
             )
+            if line.font_name and not line.font_path:
+                resolved_fam = str(read_sfnt_info(gen.glyph.font_path).get("family_name") or "").strip()
+                if resolved_fam and resolved_fam.lower() != line.font_name.lower():
+                    self.var_status.set(
+                        f"Font '{line.font_name}' not found; using '{resolved_fam}' — use Browse Font... if needed"
+                    )
+                elif self.var_status.get().startswith("Font '"):
+                    self.var_status.set("")
+            elif self.var_status.get().startswith("Font '"):
+                self.var_status.set("")
         except Exception as exc:
             self.lbl_stats.configure(text=f"Render error: {exc}")
 

@@ -427,8 +427,8 @@ local function parse_line_spec(line, line_index, play_res_x, play_res_y, styles)
         effect = line.effect or "",
         font_name = st.fontname or "",
         font_size = tonumber(st.fontsize) or 72,
-        bold = st.bold == true or st.bold == -1,
-        italic = st.italic == true or st.italic == -1,
+        bold = st.bold == true or st.bold == -1 or st.bold == 1,
+        italic = st.italic == true or st.italic == -1 or st.italic == 1,
         fill_color = ass_color_to_hex(st.color1, "#FFFFFF"),
         outline_color = ass_color_to_hex(st.color3, "#000000"),
         fill_alpha = nil,
@@ -441,7 +441,7 @@ local function parse_line_spec(line, line_index, play_res_x, play_res_y, styles)
         move = nil,
         fscx = tonumber(st.scale_x) or 100,
         fscy = tonumber(st.scale_y) or 100,
-        frz = 0,
+        frz = tonumber(st.angle) or 0,
         fad = nil,
         play_res_x = play_res_x,
         play_res_y = play_res_y,
@@ -469,8 +469,8 @@ local function parse_line_spec(line, line_index, play_res_x, play_res_y, styles)
             spec.bold = (bv == 1 or bv >= 600)
         end
 
-        local it = block:match("\\i([01])")
-        if it then spec.italic = (it == "1") end
+        local it = block:match("\\i(%-?%d+)")
+        if it then spec.italic = ((tonumber(it) or 0) ~= 0) end
 
         local c1 = block:match("\\1c(&[Hh][0-9a-fA-F]+&?)") or block:match("\\c(&[Hh][0-9a-fA-F]+&?)")
         if c1 then spec.fill_color = ass_color_to_hex(c1, spec.fill_color) end

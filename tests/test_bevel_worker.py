@@ -290,6 +290,236 @@ class TestWindowsNexusFontResolver(unittest.TestCase):
             loaded = bw.load_config(path=cfg_file)
             self.assertEqual(loaded["custom_font_path"], "/fonts/MyCustomArabic.ttf")
 
+    def test_windows_gdi_nexusfont_extraction_mocked(self) -> None:
+        import ctypes
+        from unittest import mock
+
+        dejavu = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+        self.assertTrue(os.path.isfile(dejavu))
+        font_bytes = Path(dejavu).read_bytes()
+
+        class _FakeGDI32:
+            def __init__(self, actual_face: str) -> None:
+                self.actual_face = actual_face
+                self.cleaned = {"dc": False, "obj": False}
+
+            def CreateCompatibleDC(self, _hdc: object) -> int:
+                return 1001
+
+            def CreateFontIndirectW(self, _lf_ptr: object) -> int:
+                return 2002
+
+            def SelectObject(self, _hdc: object, _obj: object) -> int:
+                return 3003
+
+            def GetTextFaceW(self, _hdc: object, _n: int, buf: object) -> int:
+                buf.value = self.actual_face  # type: ignore[attr-defined]
+                return len(self.actual_face)
+
+            def GetFontData(self, _hdc: object, dw_table: int, _off: int, buf: object, cb: int) -> int:
+                if dw_table != 0:
+                    return 0xFFFFFFFF
+                if buf is None:
+                    return len(font_bytes)
+                n = min(cb, len(font_bytes))
+                ctypes.memmove(buf, font_bytes, n)
+                return n
+
+            def DeleteObject(self, _obj: object) -> int:
+                self.cleaned["obj"] = True
+                return 1
+
+            def DeleteDC(self, _hdc: object) -> int:
+                self.cleaned["dc"] = True
+                return 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "gdi_cache"
+            fake_gdi_ok = _FakeGDI32("NexusArabicTest")
+            bw._extract_windows_gdi_font.cache_clear()
+            with (
+                mock.patch.object(bw, "os") as mock_os,
+                mock.patch.object(bw, "_get_win32_gdi32", return_value=fake_gdi_ok),
+                mock.patch.object(bw, "_GDI_CACHE_DIR", cache_dir),
+                mock.patch.object(bw, "_get_font_lookup_map", return_value={}),
+                mock.patch.object(bw, "list_system_fonts", return_value=[]),
+            ):
+                mock_os.name = "nt"
+                mock_os.path = os.path
+                mock_os.fdopen = os.fdopen
+                mock_os.replace = os.replace
+                mock_os.unlink = os.unlink
+                resolved = bw.resolve_font_file("NexusArabicTest", prefer_arabic=True)
+                self.assertIsNotNone(resolved)
+                assert resolved is not None
+                self.assertTrue(os.path.isfile(resolved))
+                self.assertTrue(resolved.endswith(".ttf"))
+                self.assertTrue(fake_gdi_ok.cleaned["dc"] and fake_gdi_ok.cleaned["obj"])
+
+            # Verify GDI substitution mismatch (e.g. asked for MissingFont, got Arial) is rejected
+            fake_gdi_sub = _FakeGDI32("Arial")
+            bw._extract_windows_gdi_font.cache_clear()
+            with (
+                mock.patch.object(bw, "os") as mock_os,
+                mock.patch.object(bw, "_get_win32_gdi32", return_value=fake_gdi_sub),
+                mock.patch.object(bw, "_GDI_CACHE_DIR", cache_dir),
+            ):
+                mock_os.name = "nt"
+                self.assertIsNone(bw._extract_windows_gdi_font("MissingFont", False, False))
+            bw._extract_windows_gdi_font.cache_clear()
+
+
+class TestFontMetricsItalicAndLibass(unittest.TestCase):
+    def test_os2_win_metrics_calibration(self) -> None:
+        from unittest import mock
+
+        freeserif = "/usr/share/fonts/truetype/freefont/FreeSerif.ttf"
+        if os.path.isfile(freeserif):
+            info = bw.read_sfnt_info(freeserif)
+            self.assertEqual(info["upm"], 1000)
+            self.assertGreater(info["win_asc"] + info["win_desc"], 1100)
+            self.assertTrue(info["has_arabic"])
+            em_px, win_asc_px, win_desc_px, _ = bw.get_ass_font_metrics(freeserif, 130.0, supersample=2)
+            self.assertAlmostEqual(win_asc_px + win_desc_px, 260.0, delta=2.0)
+            self.assertEqual(em_px, bw.calibrate_ass_font_size(freeserif, 130.0, supersample=2))
+
+        # Extreme Arabic font where usWinAscent+usWinDescent = 4400 vs UPM = 1000
+        # Old hhea/sTypo calibration blew up fs=130 to ~570; OS/2 calibration scales down to ~59 px em!
+        fake_info = {
+            "upm": 1000,
+            "win_asc": 3100,
+            "win_desc": 1300,
+            "hhea_asc": 800,
+            "hhea_desc": -200,
+            "typo_asc": 800,
+            "typo_desc": -200,
+            "is_italic": False,
+            "is_bold": False,
+            "family_name": "TallArabic",
+            "has_arabic": True,
+        }
+        with mock.patch.object(bw, "read_sfnt_info", return_value=fake_info):
+            em_px, w_asc, w_desc, _ = bw.get_ass_font_metrics("dummy.ttf", 130.0, supersample=2)
+            self.assertEqual(em_px, 59)
+            self.assertAlmostEqual(w_asc + w_desc, 260.0, delta=2.0)
+
+    def test_faux_italic_shears_upright_font_and_skips_native_italic(self) -> None:
+        unifont = "/usr/share/fonts/opentype/unifont/unifont.otf"
+        if os.path.isfile(unifont):
+            up_info = bw.read_sfnt_info(unifont)
+            self.assertFalse(up_info["is_italic"])
+            params = bw.BevelParams(style="Inner Bevel", size_px=3)
+            g_up = bw.render_glyph_mask(
+                bw.SubtitleLineSpec(text="I", font_path=unifont, font_size=130, italic=False),
+                params,
+            )
+            g_it = bw.render_glyph_mask(
+                bw.SubtitleLineSpec(text="I", font_path=unifont, font_size=130, italic=True),
+                params,
+            )
+            ys0, xs0 = np.nonzero(g_up.binary_mask > 0)
+            ys1, xs1 = np.nonzero(g_it.binary_mask > 0)
+            dx0 = float(xs0[ys0 == ys0.min()].mean() - xs0[ys0 == ys0.max()].mean())
+            dx1 = float(xs1[ys1 == ys1.min()].mean() - xs1[ys1 == ys1.max()].mean())
+            self.assertAlmostEqual(dx0, 0.0, delta=1.5)
+            self.assertGreater(dx1, 10.0)  # Top leans right (+x) for faux italic!
+
+        freeserif_it = "/usr/share/fonts/truetype/freefont/FreeSerifItalic.ttf"
+        if os.path.isfile(freeserif_it):
+            self.assertTrue(bw.read_sfnt_info(freeserif_it)["is_italic"])
+
+    def test_vector_lines_reset_fscx_fscy(self) -> None:
+        spec = bw.SubtitleLineSpec(
+            text="BEVEL",
+            layer=0,
+            font_size=72,
+            fscx=150.0,
+            fscy=120.0,
+            frz=0.0,
+        )
+        res = bw.generate_ass_lines(spec, bw.BevelParams(style="Emboss", vectorize_base=True, tonal_bands=1))
+        for item in res.lines:
+            if "\\p2" in item["text"]:
+                self.assertIn("\\fscx100\\fscy100", item["text"])
+                self.assertIn("\\frz0", item["text"])
+
+    def test_libass_alignment_and_faux_italic(self) -> None:
+        import ctypes
+
+        try:
+            libass = ctypes.CDLL("libass.so.9")
+        except OSError:
+            self.skipTest("libass.so.9 not available")
+
+        class _ASSImage(ctypes.Structure):
+            pass
+
+        _ASSImage._fields_ = [
+            ("w", ctypes.c_int), ("h", ctypes.c_int), ("stride", ctypes.c_int),
+            ("bitmap", ctypes.POINTER(ctypes.c_uint8)), ("color", ctypes.c_uint32),
+            ("dst_x", ctypes.c_int), ("dst_y", ctypes.c_int),
+            ("next", ctypes.POINTER(_ASSImage)), ("type", ctypes.c_int),
+        ]
+        libass.ass_library_init.restype = ctypes.c_void_p
+        libass.ass_renderer_init.argtypes = [ctypes.c_void_p]
+        libass.ass_renderer_init.restype = ctypes.c_void_p
+        libass.ass_set_frame_size.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        libass.ass_set_fonts.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        libass.ass_read_memory.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
+        libass.ass_read_memory.restype = ctypes.c_void_p
+        libass.ass_render_frame.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_longlong, ctypes.POINTER(ctypes.c_int)]
+        libass.ass_render_frame.restype = ctypes.POINTER(_ASSImage)
+
+        def _render_bbox(ass_doc: str) -> tuple[int, int, int, int]:
+            lib = libass.ass_library_init()
+            ren = libass.ass_renderer_init(lib)
+            libass.ass_set_frame_size(ren, 1920, 1080)
+            libass.ass_set_fonts(ren, None, b"sans-serif", 1, None, 1)
+            raw = ass_doc.encode("utf-8")
+            track = libass.ass_read_memory(lib, raw, len(raw), None)
+            changed = ctypes.c_int(0)
+            img_p = libass.ass_render_frame(ren, track, 1000, ctypes.byref(changed))
+            canvas = np.zeros((1080, 1920), dtype=np.uint8)
+            while img_p:
+                im = img_p.contents
+                if im.w > 0 and im.h > 0:
+                    buf = np.ctypeslib.as_array(im.bitmap, shape=(im.h, im.stride))[:, : im.w]
+                    y0 = max(0, im.dst_y)
+                    x0 = max(0, im.dst_x)
+                    y1 = min(1080, im.dst_y + im.h)
+                    x1 = min(1920, im.dst_x + im.w)
+                    if y1 > y0 and x1 > x0:
+                        sub = buf[y0 - im.dst_y : y1 - im.dst_y, x0 - im.dst_x : x1 - im.dst_x]
+                        canvas[y0:y1, x0:x1] = np.maximum(canvas[y0:y1, x0:x1], sub)
+                img_p = im.next
+            ys, xs = np.nonzero(canvas > 64)
+            self.assertGreater(xs.size, 0)
+            return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
+        header = (
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,DejaVu Sans,130,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,10,10,10,1\n\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        )
+        for font_name, text, italic in (
+            ("FreeSerif", "أهلاً بكم", False),
+            ("Unifont", "HELLO", True),
+        ):
+            spec = bw.SubtitleLineSpec(
+                text=text, font_name=font_name, font_size=130, italic=italic, an=5, pos_x=960, pos_y=540
+            )
+            gen = bw.generate_ass_lines(spec, bw.BevelParams(style="Inner Bevel", vectorize_base=True, tonal_bands=1))
+            # Compare libass native text against our vectorized base drawing
+            native_spec = bw.generate_ass_lines(spec, bw.BevelParams(style="Inner Bevel", vectorize_base=False, tonal_bands=1))
+            bb_text = _render_bbox(header + bw.format_dialogue_line(native_spec.lines[0], spec) + "\n")
+            bb_vec = _render_bbox(header + bw.format_dialogue_line(gen.lines[0], spec) + "\n")
+            self.assertLessEqual(abs(bb_vec[0] - bb_text[0]), 6, f"{font_name}: left {bb_vec} vs {bb_text}")
+            self.assertLessEqual(abs(bb_vec[2] - bb_text[2]), 6, f"{font_name}: right {bb_vec} vs {bb_text}")
+            self.assertLessEqual(abs(bb_vec[1] - bb_text[1]), 4, f"{font_name}: top {bb_vec} vs {bb_text}")
+            self.assertLessEqual(abs(bb_vec[3] - bb_text[3]), 4, f"{font_name}: bottom {bb_vec} vs {bb_text}")
+
 
 if __name__ == "__main__":
     unittest.main()
